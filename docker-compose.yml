@@ -1,0 +1,98 @@
+version: "3.9"
+
+services:
+  # ── Postgres ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentdb
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agentpass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agentdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Redis (task queue) ────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Orchestrator (FastAPI) ────────────────────────────────────────────────
+  orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://agent:agentpass@db:5432/agentdb
+      REDIS_URL: redis://redis:6379
+      ENVIRONMENT: local
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./orchestrator:/app          # live-reload in dev
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ── Worker (coding agent loop) ────────────────────────────────────────────
+  worker:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://agent:agentpass@db:5432/agentdb
+      REDIS_URL: redis://redis:6379
+      ENVIRONMENT: local
+      # Sandbox: worker spawns Docker containers — needs Docker socket
+    volumes:
+      - ./orchestrator:/app
+      - /var/run/docker.sock:/var/run/docker.sock  # for sandbox containers
+      - repo_workspace:/workspace
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: python -m app.worker
+
+  # ── Sandbox image (pre-pulled so worker doesn't wait) ─────────────────────
+  # The worker spins up short-lived containers from this image per run.
+  # We just pull it here; the worker references it by name.
+  sandbox_pull:
+    image: python:3.12-slim
+    command: echo "sandbox image ready"
+
+  # ── Adminer (DB GUI — optional, comment out if not needed) ────────────────
+  adminer:
+    image: adminer:4
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    depends_on:
+      - db
+
+volumes:
+  pg_data:
+  repo_workspace:
